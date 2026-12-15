@@ -41,6 +41,41 @@ export async function recoverLegacyIntents(redis,vods){
   const matches=candidates.flatMap((c,i)=>values[i]==='pending'?[{...c,reservation:'pending'}]:typeof values[i]==='string'&&/^created:[A-Za-z0-9_-]{1,160}$/.test(values[i])?[{...c,reservation:'created',clipId:values[i].slice(8)}]:[]);
   return {checked:keys.length,matches,exactAttribution:false};
 }
+// A distinct owner-authorized alternative test, not a retry of the failed
+// interval. Requires the recovered original intent and an empty reconciliation.
+export async function runAlternativePublication({state,redis,helix,create,log,enabled}){
+  if(!enabled||state?.channel!=='saevond'||state.broadcasterId!==OWNER||state.live||state.ending||!redis)return;
+  const originalKey='sweatyclanker:owner-requested-vod-publication-test:20261215';
+  const key=originalKey+':alternative:v1';
+  if(await redis.get(key)||await redis.get(originalKey)!=='reserved')return;
+  const vods=await helix('/videos',{user_id:OWNER,type:'archive',sort:'time',first:10});
+  const diagnostic=await recoverLegacyIntents(redis,vods);
+  if(diagnostic.matches.length!==1||diagnostic.matches[0].vodId!=='2958264749'||diagnostic.matches[0].endSeconds!==75||diagnostic.matches[0].reservation!=='pending'){log.info('sweaty_alternative_blocked original_intent_unconfirmed');return;}
+  const existing=await helix('/clips',{broadcaster_id:OWNER,first:100,started_at:'2026-12-15T19:57:29Z',ended_at:new Date().toISOString()});
+  if(!Array.isArray(existing)||existing.length!==0){log.info('sweaty_alternative_blocked reconciliation_not_empty');return;}
+  const eligible=vods.filter(v=>v?.id!=='2958264749'&&v?.viewable==='public'&&Date.parse(v.published_at)>0&&Date.now()-Date.parse(v.published_at)>=24*3600000);
+  const plan=choosePublicationTest(eligible,OWNER);
+  if(!plan){log.info('sweaty_alternative_blocked no_alternative_archive');return;}
+  plan.title='SweatyClanker automated VOD publication test 2';
+  if(await redis.set(key,JSON.stringify({state:'reserved',plan,requestedAt:new Date().toISOString()}),'NX')!=='OK')return;
+  log.info('sweaty_alternative_intent '+JSON.stringify({vodId:plan.vodId,endSeconds:plan.endSeconds,duration:plan.durationSeconds,excludedVod:'2958264749'}));
+  try{
+    const row=await create(plan);
+    const {verifiedClipRow}=await import('../clips/verifiedClip.js');
+    if(!verifiedClipRow(row,{clipId:row?.id,broadcasterId:OWNER,vodId:plan.vodId}))throw Error('publication_readback_mismatch');
+    const receipt={clipId:row.id,url:row.url,broadcasterId:OWNER,vodId:plan.vodId,independentReadback:true,publicationCreated:true,testOnly:true,semanticVerified:false,viralAccuracyVerified:false};
+    if(await redis.set(key,JSON.stringify(receipt))!=='OK')throw Error('publication_receipt_persistence_failed');
+    log.info('sweaty_alternative_publication_receipt '+JSON.stringify(receipt));
+  }catch(e){
+    const status=Number(e?.response?.status)||null;
+    const body=e?.response?.data;
+    // Only classify the provider error; never log free-form response, URLs,
+    // credentials or request headers.
+    const message=typeof body?.message==='string'?body.message:'';
+    const category=/not authorized|forbidden/i.test(message)?'permission':/not found/i.test(message)?'not_found':/offset|duration|invalid/i.test(message)?'validation':/internal|server/i.test(message)?'server': 'unclassified';
+    log.warn('sweaty_alternative_publication_error '+JSON.stringify({status,category,vodId:plan.vodId,ambiguous:true,retryAllowed:false}));
+  }
+}
 export async function runPublicationTest({state,redis,helix,create,log,enabled,lookupCreator=async()=> (await import('../twitch/auth.js')).getAuthenticatedUserId()}) {
   if(!enabled||state?.channel!=='saevond'||state.broadcasterId!==OWNER||state.live||state.ending||!redis)return;
   const key='sweatyclanker:owner-requested-vod-publication-test:20261215';
