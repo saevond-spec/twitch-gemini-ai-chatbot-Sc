@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip, describeMediaUrl, chooseMediaUrl } from './twitchEvidence.js';
+import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip, describeMediaUrl, chooseMediaUrl, buildClipViewSample, compareClipViewSamples } from './twitchEvidence.js';
 
 const frame=96*54;
 const clip={id:'OwnedClip-1',broadcaster_id:'42',duration:5,view_count:5};
@@ -73,4 +73,21 @@ test('URL diagnostics never retain signed query or credentials',()=>{
   assert.equal(JSON.stringify(report).includes('secret'),false);
   assert.deepEqual(describeMediaUrl(null),{state:'missing'});
   assert.deepEqual(describeMediaUrl('not a URL'),{state:'malformed'});
+});
+
+test('growth measurement compares only identical owned clip IDs across observations',()=>{
+  const first=buildClipViewSample([{...clip,view_count:5},{...clip,id:'departing',view_count:100},{...clip,id:'foreign',broadcaster_id:'99',view_count:200}], '42', 1000);
+  const second=buildClipViewSample([{...clip,view_count:8},{...clip,id:'new',view_count:40},{...clip,id:'new',view_count:99}], '42', 2000);
+  const report=compareClipViewSamples(first,second);
+  assert.equal(report.sampledClips,2);
+  assert.equal(report.sampledViews,48);
+  assert.equal(report.matchedClips,1);
+  assert.equal(report.matchedViewDelta,3);
+  assert.equal(report.causalAttribution,false);
+  assert.equal(report.completeInventory,false);
+});
+test('first observation and mismatched broadcasters never imply growth',()=>{
+  const current=buildClipViewSample([clip],'42',2000);
+  assert.equal(compareClipViewSamples(null,current).matchedViewDelta,null);
+  assert.equal(compareClipViewSamples(buildClipViewSample([{...clip,broadcaster_id:'99'}],'99',1000),current).matchedViewDelta,null);
 });
