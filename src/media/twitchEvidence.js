@@ -54,6 +54,42 @@ export function measureAudio(bytes) {
   for (let i=0;i<bytes.length;i+=2) square += (bytes.readInt16LE(i)/32768)**2;
   return { samples: bytes.length/2, rms: Number(Math.sqrt(square/(bytes.length/2)).toFixed(6)) };
 }
+// Rank observable activity, never infer a specific kill, victory or game event
+// from motion/audio alone. Half-second motion bins, one-second audio bins.
+export function rankActivityWindows(videoBytes,audioBytes,seconds) {
+  const {frames}=measureVideo(videoBytes);
+  const motion=[];
+  for(let f=1;f<frames;f++){
+    let delta=0;
+    for(let j=0;j<FRAME;j++)delta+=Math.abs(videoBytes[f*FRAME+j]-videoBytes[(f-1)*FRAME+j]);
+    motion.push(delta/(FRAME*255));
+  }
+  const audio=[];
+  if(audioBytes){
+    measureAudio(audioBytes);
+    for(let i=0;i+16000<=audioBytes.length;i+=16000)audio.push(measureAudio(audioBytes.subarray(i,i+16000)).rms);
+  }
+  const median=xs=>{const v=[...xs].sort((a,b)=>a-b);return v.length?(v[Math.floor((v.length-1)/2)]+v[Math.ceil((v.length-1)/2)])/2:0;};
+  const baselineMotion=median(motion),baselineAudio=median(audio);
+  const windows=[];
+  for(let start=0;start+2<=seconds;start++){
+    const m=motion.slice(start*2,Math.min(motion.length,(start+2)*2-1));
+    const a=audio.slice(start,start+2);
+    if(m.length<3)continue;
+    const mean=xs=>xs.reduce((n,x)=>n+x,0)/xs.length;
+    const visual=mean(m),sound=a.length===2?mean(a):null;
+    const motionLift=Math.max(0,visual-baselineMotion),audioLift=sound===null?0:Math.max(0,sound-baselineAudio);
+    // Bounded heuristic, not a probability or validated virality predictor.
+    const score=Math.round(100*(0.65*Math.min(1,motionLift/0.12)+0.35*Math.min(1,audioLift/0.08)));
+    windows.push({startSeconds:start,endSeconds:start+2,score,meanMotion:Number(visual.toFixed(6)),meanAudioRms:sound===null?null:Number(sound.toFixed(6)),classification:'activity_only'});
+  }
+  const best=windows.sort((x,y)=>y.score-x.score||x.startSeconds-y.startSeconds)[0]||null;
+  return {best:best?.score>0?best:null,windowsCompared:windows.length,semanticVerified:false,viralAccuracyVerified:false};
+}
+export function summarizeVodAvailability(rows,broadcasterId) {
+  const owned=(Array.isArray(rows)?rows:[]).filter(v=>v?.user_id===broadcasterId&&/^\d+$/.test(v.id||'')&&v.type==='archive');
+  return {ownedArchives:owned.length,eligibleArchiveIds:owned.map(v=>v.id).slice(0,10),completeInventory:false,publicationCreated:false};
+}
 async function fetchMedia(url, file) {
   if (!mediaUrlAllowed(url)) throw new Error('media_host_rejected');
   const controller = new AbortController();
@@ -104,14 +140,16 @@ export async function analyzeExistingClip(clip, { downloads = getClipDownloads, 
   try {
     const file=join(dir,'clip.mp4');
     const bytes=await retrieve(url,file);
-    const video=measureVideo(await decoder(file,['-map','0:v:0','-an','-vf','fps=2,scale=96:54,format=gray','-f','rawvideo'],FRAME*(Math.ceil(seconds*2)+2),seconds));
+    const videoBytes=await decoder(file,['-map','0:v:0','-an','-vf','fps=2,scale=96:54,format=gray','-f','rawvideo'],FRAME*(Math.ceil(seconds*2)+2),seconds);
+    const video=measureVideo(videoBytes);
     // Require coverage consistent with Twitch's duration, not just two decoded frames.
     if(Math.abs(video.frames/2-seconds)>1) throw new Error('video_duration_mismatch');
-    let audio=null;
-    try { audio=measureAudio(await decoder(file,['-map','0:a:0','-vn','-ac','1','-ar','8000','-f','s16le'],Math.ceil(seconds*16000)+16000,seconds));
+    let audio=null,audioBytes=null;
+    try { audioBytes=await decoder(file,['-map','0:a:0','-vn','-ac','1','-ar','8000','-f','s16le'],Math.ceil(seconds*16000)+16000,seconds);
+      audio=measureAudio(audioBytes);
       if(Math.abs(audio.samples/8000-seconds)>1)throw Error('audio_duration_mismatch'); }
     catch(e){if(e.message!=='missing_stream') throw e;}
-    return {sourcePlatform:'twitch',clipId:clip.id,broadcasterId:clip.broadcaster_id,mediaBytes:bytes,duration:clip.duration,sampleSeconds:seconds,fullClipDecoded:seconds===clip.duration,...video,audio,mediaDecoded:true,semanticVerified:false,publicationCreated:false};
+    return {sourcePlatform:'twitch',clipId:clip.id,broadcasterId:clip.broadcaster_id,mediaBytes:bytes,duration:clip.duration,sampleSeconds:seconds,fullClipDecoded:seconds===clip.duration,...video,audio,activity:rankActivityWindows(videoBytes,audioBytes,seconds),mediaDecoded:true,semanticVerified:false,publicationCreated:false};
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
 // Bounded discovery: recent first, then all-time if the recent sample is ineligible.
@@ -164,9 +202,13 @@ export async function probeExistingTwitchClip(state,helix) {
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v6:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v7:'+state.broadcasterId,'reserved','EX',86400,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
+    try {
+      const vods=await helix('/videos',{user_id:state.broadcasterId,type:'archive',sort:'time',first:10});
+      log.info('sweaty_vod_availability_receipt '+JSON.stringify(summarizeVodAvailability(vods,state.broadcasterId)));
+    }catch(e){log.warn('VOD availability check failed: '+(Number(e?.response?.status)||'unknown'));}
     const {clip,recentReturned,allTimeReturned,rows}=await discoverOwnedClip(helix,state.broadcasterId,now);
     try{await recordClipViewSample(redis,rows,state.broadcasterId,now);}catch{log.warn('Clip growth baseline unavailable');}
     log.info('sweaty_clip_discovery_receipt '+JSON.stringify({recentReturned,allTimeReturned,eligible:Boolean(clip),completeInventory:false}));
