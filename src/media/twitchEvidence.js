@@ -212,6 +212,13 @@ export async function probeExistingTwitchClip(state,helix) {
       await runPublicationTest({state,redis,helix,create:createClipFromVod,log,enabled:true});
     }catch(e){log.warn('sweaty_publication_test_blocked '+(Number(e?.response?.status)||'preflight_failed'));}
   }
+  if(process.env.SWEATY_ALTERNATIVE_VOD_TEST==='true'){
+    try{
+      const {runAlternativePublication}=await import('./publicationTest.js');
+      const {createClipFromVod}=await import('../clips/twitchClipService.js');
+      await runAlternativePublication({state,redis,helix,create:createClipFromVod,log,enabled:true});
+    }catch(e){log.warn('sweaty_alternative_blocked '+(Number(e?.response?.status)||'preflight_failed'));}
+  }
   try {
     // At most one bounded decode attempt per eight hours across restarts.
     const reserved=await redis.set('sweatyclanker:twitch-media-probe-v8:'+state.broadcasterId,'reserved','EX',28800,'NX');
