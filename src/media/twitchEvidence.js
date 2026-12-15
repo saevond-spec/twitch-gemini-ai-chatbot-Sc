@@ -22,6 +22,17 @@ export function mediaUrlAllowed(value) {
     return u.protocol === 'https:' && HOSTS.has(u.hostname) && !u.username && !u.password && !u.port && !u.hash;
   } catch { return false; }
 }
+// Never log signed paths, query parameters, credentials, or full URLs.
+export function describeMediaUrl(value) {
+  if(value===null||value===undefined||value==='')return {state:'missing'};
+  try{
+    const u=new URL(value);
+    return {state:mediaUrlAllowed(value)?'allowed':'rejected',host:/^[a-z0-9.-]{1,253}$/.test(u.hostname)?u.hostname:'invalid',https:u.protocol==='https:',hasCredentials:Boolean(u.username||u.password),hasPort:Boolean(u.port),hasFragment:Boolean(u.hash)};
+  }catch{return {state:'malformed'};}
+}
+export function chooseMediaUrl(receipt) {
+  return [receipt?.landscape_download_url,receipt?.portrait_download_url].find(mediaUrlAllowed)||null;
+}
 export function pickOwnedClip(rows, broadcasterId) {
   return (Array.isArray(rows) ? rows : []).filter(c => c &&
     c.broadcaster_id === broadcasterId && /^[A-Za-z0-9_-]{1,160}$/.test(c.id || '') &&
@@ -79,8 +90,11 @@ function decode(file, outputArgs, maxOutput) {
 export async function analyzeExistingClip(clip, { downloads = getClipDownloads, retrieve = fetchMedia, decoder = decode } = {}) {
   const receipt=await downloads({broadcasterId:clip.broadcaster_id,clipId:clip.id});
   if(receipt?.clip_id!==clip.id) throw new Error('clip_receipt_mismatch');
-  const url=receipt.landscape_download_url || receipt.portrait_download_url;
-  if(!mediaUrlAllowed(url)) throw new Error('media_host_rejected');
+  const url=chooseMediaUrl(receipt);
+  if(!url){
+    log.info('sweaty_clip_url_diagnostic '+JSON.stringify({landscape:describeMediaUrl(receipt.landscape_download_url),portrait:describeMediaUrl(receipt.portrait_download_url)}));
+    throw new Error('media_host_rejected');
+  }
   const dir=await mkdtemp(join(tmpdir(),'sweaty-evidence-'));
   try {
     const file=join(dir,'clip.mp4');
@@ -115,7 +129,7 @@ export async function probeExistingTwitchClip(state,helix) {
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v2:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v3:'+state.broadcasterId,'reserved','EX',86400,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
     const {clip,recentReturned,allTimeReturned}=await discoverOwnedClip(helix,state.broadcasterId,now);
