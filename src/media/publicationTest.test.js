@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {choosePublicationTest,runPublicationTest} from './publicationTest.js';
+import {choosePublicationTest,runPublicationTest,reconcileLegacyPublication} from './publicationTest.js';
 const owner='63722174', vod={id:'123',user_id:owner,type:'archive',duration:'5m',muted_segments:[]}, state={channel:'saevond',broadcasterId:owner,live:false,ending:false};
 test('test selects owned archive and avoids muted interval',()=>{
   assert.equal(choosePublicationTest([{...vod,user_id:'99'}],owner),null);
@@ -20,4 +20,19 @@ test('ambiguous failure is never retried',async()=>{
   let calls=0;const redis=storage();
   const args={state,redis,helix:async()=>[vod],create:async()=>{calls++;throw Error('network_failure');},log:{info(){},warn(){}},enabled:true};
   await runPublicationTest(args);await runPublicationTest(args);assert.equal(calls,1);
+});
+
+test('legacy ambiguous publication identifies matching candidates without claiming verification',()=>{
+  const candidate={id:'matching-clip',broadcaster_id:owner,creator_id:'1234',title:'SweatyClanker automated VOD clip test',video_id:'567',duration:15,created_at:'2026-12-15T19:57:31Z'};
+  const report=reconcileLegacyPublication([candidate,{...candidate,id:'foreign',creator_id:'other'},{...candidate,id:'old',created_at:'2026-12-14T19:57:31Z'}],'1234');
+  assert.equal(report.matches.length,1);
+  assert.equal(report.matches[0].clipId,'matching-clip');
+  assert.equal(report.publicationVerified,false);
+  assert.equal(report.retryAllowed,false);
+});
+test('legacy reservation reconciliation does not call creation',async()=>{
+  let posts=0,reads=0;const redis=storage();
+  await redis.set('sweatyclanker:owner-requested-vod-publication-test:20261215','reserved');
+  await runPublicationTest({state,redis,enabled:true,lookupCreator:async()=> '1234',helix:async p=>{assert.equal(p,'/clips');reads++;return [];},create:async()=>{posts++;},log:{info(){},warn(){}}});
+  assert.equal(posts,0);assert.equal(reads,1);
 });
