@@ -206,7 +206,8 @@ export async function probeExistingTwitchClip(state,helix) {
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v7:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    // At most one bounded decode attempt per eight hours across restarts.
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v8:'+state.broadcasterId,'reserved','EX',28800,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
     try {
@@ -221,14 +222,17 @@ export async function probeExistingTwitchClip(state,helix) {
     let prior=null;
     try{prior=JSON.parse(await redis.get(benchmarkKey)||'null');}catch{}
     let ledger=advanceBenchmark(prior,rows,state.broadcasterId,now);
-    await redis.set(benchmarkKey,JSON.stringify(ledger),'EX',90*86400);
+    if(await redis.set(benchmarkKey,JSON.stringify(ledger),'EX',90*86400)!=='OK')throw Error('benchmark_persistence_failed');
+    log.info('sweaty_highlight_outcome_receipt '+JSON.stringify({pending:ledger.pending.length,...evaluateRanking(ledger.outcomes),source:'historical_owned_clip_sample'}));
     const selected=chooseEvaluationClip(rows,state.broadcasterId,ledger);
     if(!selected){log.info('Highlight benchmark: no unscored eligible clip');return;}
     const result=await analyzeExistingClip(selected,{sampleSeconds:8});
     log.info('sweaty_twitch_media_receipt '+JSON.stringify(result));
+    const before=ledger.pending.length;
     ledger=addPrediction(ledger,selected,result.activity.best?.rawScore||0,now);
+    if(ledger.pending.length!==before+1)throw Error('benchmark_prediction_rejected');
     if(await redis.set(benchmarkKey,JSON.stringify(ledger),'EX',90*86400)!=='OK')throw Error('benchmark_persistence_failed');
-    log.info('sweaty_highlight_benchmark_receipt '+JSON.stringify({pending:ledger.pending.length,...evaluateRanking(ledger.outcomes),predictionRecorded:true,source:'historical_owned_clip_sample'}));
+    log.info('sweaty_highlight_benchmark_receipt '+JSON.stringify({pending:ledger.pending.length,...evaluateRanking(ledger.outcomes),predictionRecorded:true,prediction:{clipId:selected.id,initialViews:selected.view_count,score:result.activity.best?.rawScore||0,observedAt:new Date(now).toISOString()},source:'historical_owned_clip_sample'}));
   } catch(e) {
     const status=Number(e?.response?.status || 0);
     const safe=/^[a-z_]{1,64}$/.test(e?.message || '')?e.message:'operation_failed';
