@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {choosePublicationTest,runPublicationTest,reconcileLegacyPublication} from './publicationTest.js';
+import {choosePublicationTest,runPublicationTest,reconcileLegacyPublication,recoverLegacyIntents} from './publicationTest.js';
 const owner='63722174', vod={id:'123',user_id:owner,type:'archive',duration:'5m',muted_segments:[]}, state={channel:'saevond',broadcasterId:owner,live:false,ending:false};
 test('test selects owned archive and avoids muted interval',()=>{
   assert.equal(choosePublicationTest([{...vod,user_id:'99'}],owner),null);
@@ -33,6 +33,18 @@ test('legacy ambiguous publication identifies matching candidates without claimi
 test('legacy reservation reconciliation does not call creation',async()=>{
   let posts=0,reads=0;const redis=storage();
   await redis.set('sweatyclanker:owner-requested-vod-publication-test:20261215','reserved');
-  await runPublicationTest({state,redis,enabled:true,lookupCreator:async()=> '1234',helix:async p=>{assert.equal(p,'/clips');reads++;return [];},create:async()=>{posts++;},log:{info(){},warn(){}}});
-  assert.equal(posts,0);assert.equal(reads,1);
+  await runPublicationTest({state,redis,enabled:true,lookupCreator:async()=> '1234',helix:async p=>{assert.ok(['/clips','/videos'].includes(p));reads++;return [];},create:async()=>{posts++;},log:{info(){},warn(){}}});
+  assert.equal(posts,0);assert.equal(reads,2);
+});
+
+test('legacy intent recovery checks only owned archive candidate keys',async()=>{
+  const report=await recoverLegacyIntents({mget:async(...keys)=>{
+    assert.equal(keys.length,4);
+    assert.ok(keys.every(k=>k.startsWith('sweatyclanker:vod-clip-intent:v1:'+owner+':123:')));
+    return ['pending',null,null,null];
+  }},[vod,{...vod,user_id:'99',id:'456'}]);
+  assert.equal(report.checked,4);
+  assert.equal(report.matches.length,1);
+  assert.equal(report.matches[0].endSeconds,75);
+  assert.equal(report.exactAttribution,false);
 });
