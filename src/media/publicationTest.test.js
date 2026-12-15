@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {choosePublicationTest,runPublicationTest,reconcileLegacyPublication,recoverLegacyIntents} from './publicationTest.js';
+import {choosePublicationTest,runPublicationTest,reconcileLegacyPublication,recoverLegacyIntents,runAlternativePublication} from './publicationTest.js';
 const owner='63722174', vod={id:'123',user_id:owner,type:'archive',duration:'5m',muted_segments:[]}, state={channel:'saevond',broadcasterId:owner,live:false,ending:false};
 test('test selects owned archive and avoids muted interval',()=>{
   assert.equal(choosePublicationTest([{...vod,user_id:'99'}],owner),null);
@@ -47,4 +47,26 @@ test('legacy intent recovery checks only owned archive candidate keys',async()=>
   assert.equal(report.matches.length,1);
   assert.equal(report.matches[0].endSeconds,75);
   assert.equal(report.exactAttribution,false);
+});
+
+test('alternative publication excludes original VOD and never repeats an ambiguous POST',async()=>{
+ const redis=storage();
+ await redis.set('sweatyclanker:owner-requested-vod-publication-test:20261215','reserved');
+ const original={...vod,id:'2958264749',viewable:'public',published_at:'2026-12-10T00:00:00Z'};
+ const other={...original,id:'2958127655'};
+ redis.mget=async(...keys)=>keys.map(k=>k.endsWith(':2958264749:75:15')?'pending':null);
+ let posts=0;
+ const args={state,redis,enabled:true,helix:async p=>p==='/videos'?[original,other]:[],create:async plan=>{
+   posts++;assert.equal(plan.vodId,other.id);throw Error('network_failure');
+ },log:{info(){},warn(){}}};
+ await runAlternativePublication({...args,enabled:false});assert.equal(posts,0);
+ await runAlternativePublication(args);await runAlternativePublication(args);assert.equal(posts,1);
+});
+test('alternative publication abstains if reconciliation contains a clip',async()=>{
+ const redis=storage();
+ await redis.set('sweatyclanker:owner-requested-vod-publication-test:20261215','reserved');
+ redis.mget=async(...keys)=>keys.map(k=>k.endsWith(':2958264749:75:15')?'pending':null);
+ let posts=0;
+ await runAlternativePublication({state,redis,enabled:true,helix:async p=>p==='/videos'?[{...vod,id:'2958264749'}]:[{id:'existing'}],create:async()=>{posts++;},log:{info(){},warn(){}}});
+ assert.equal(posts,0);
 });
