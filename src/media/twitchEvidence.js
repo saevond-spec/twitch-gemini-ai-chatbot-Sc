@@ -109,12 +109,41 @@ export async function analyzeExistingClip(clip, { downloads = getClipDownloads, 
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
 // Bounded discovery: recent first, then all-time if the recent sample is ineligible.
+export function buildClipViewSample(rows,broadcasterId,now) {
+  const clips=Object.create(null);
+  for(const c of Array.isArray(rows)?rows.slice(0,100):[]){
+    if(c?.broadcaster_id!==broadcasterId||!(/^[A-Za-z0-9_-]{1,160}$/).test(c.id||'')||!Number.isSafeInteger(c.view_count)||c.view_count<0)continue;
+    if(Object.hasOwn(clips,c.id))continue;
+    clips[c.id]=c.view_count;
+  }
+  return {at:new Date(now).toISOString(),broadcasterId,clips};
+}
+export function compareClipViewSamples(previous,current) {
+  const ids=Object.keys(current.clips);
+  const prior=previous?.broadcasterId===current.broadcasterId&&Date.parse(previous.at)<Date.parse(current.at)?previous.clips:null;
+  const shared=prior?ids.filter(id=>Object.hasOwn(prior,id)&&Number.isSafeInteger(prior[id])&&prior[id]>=0):[];
+  return {sampleAt:current.at,sampledClips:ids.length,sampledViews:ids.reduce((n,id)=>n+current.clips[id],0),
+    priorAt:shared.length?previous.at:null,matchedClips:shared.length,matchedViewDelta:shared.length?shared.reduce((n,id)=>n+current.clips[id]-prior[id],0):null,completeInventory:false,causalAttribution:false};
+}
+async function recordClipViewSample(redis,rows,broadcasterId,now) {
+  const current=buildClipViewSample(rows,broadcasterId,now);
+  if(!Object.keys(current.clips).length)return;
+  const key='sweatyclanker:owned-clip-view-sample:v1:'+broadcasterId;
+  let previous=null;
+  try{previous=JSON.parse(await redis.get(key)||'null');}catch{}
+  const report=compareClipViewSamples(previous,current);
+  // An hourly retry must not replace the daily baseline.
+  if(!previous||!Number.isFinite(Date.parse(previous.at))||now-Date.parse(previous.at)>=23*3600000){
+    await redis.set(key,JSON.stringify(current),'EX',90*86400);
+    log.info('sweaty_clip_growth_receipt '+JSON.stringify(report));
+  }
+}
 export async function discoverOwnedClip(helix,broadcasterId,now=Date.now()) {
   const recent=await helix('/clips',{broadcaster_id:broadcasterId,first:100,started_at:new Date(now-30*86400000).toISOString(),ended_at:new Date(now).toISOString()});
   const candidate=pickOwnedClip(recent,broadcasterId);
-  if(candidate)return {clip:candidate,recentReturned:recent.length,allTimeReturned:null};
+  if(candidate)return {clip:candidate,recentReturned:recent.length,allTimeReturned:null,rows:recent};
   const all=await helix('/clips',{broadcaster_id:broadcasterId,first:100});
-  return {clip:pickOwnedClip(all,broadcasterId),recentReturned:recent.length,allTimeReturned:all.length};
+  return {clip:pickOwnedClip(all,broadcasterId),recentReturned:recent.length,allTimeReturned:all.length,rows:all};
 }
 let nextAttemptAt=0;
 export async function probeExistingTwitchClip(state,helix) {
@@ -129,10 +158,11 @@ export async function probeExistingTwitchClip(state,helix) {
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v3:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v4:'+state.broadcasterId,'reserved','EX',86400,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
-    const {clip,recentReturned,allTimeReturned}=await discoverOwnedClip(helix,state.broadcasterId,now);
+    const {clip,recentReturned,allTimeReturned,rows}=await discoverOwnedClip(helix,state.broadcasterId,now);
+    try{await recordClipViewSample(redis,rows,state.broadcasterId,now);}catch{log.warn('Clip growth baseline unavailable');}
     log.info('sweaty_clip_discovery_receipt '+JSON.stringify({recentReturned,allTimeReturned,eligible:Boolean(clip),completeInventory:false}));
     if(!clip){log.info('Twitch media probe: no eligible existing clip');return;}
     const result=await analyzeExistingClip(clip);
