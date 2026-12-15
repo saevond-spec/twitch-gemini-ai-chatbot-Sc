@@ -94,6 +94,14 @@ export async function analyzeExistingClip(clip, { downloads = getClipDownloads, 
     return {sourcePlatform:'twitch',clipId:clip.id,broadcasterId:clip.broadcaster_id,mediaBytes:bytes,duration:clip.duration,...video,audio,mediaDecoded:true,semanticVerified:false,publicationCreated:false};
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
+// Bounded discovery: recent first, then all-time if the recent sample is ineligible.
+export async function discoverOwnedClip(helix,broadcasterId,now=Date.now()) {
+  const recent=await helix('/clips',{broadcaster_id:broadcasterId,first:100,started_at:new Date(now-30*86400000).toISOString(),ended_at:new Date(now).toISOString()});
+  const candidate=pickOwnedClip(recent,broadcasterId);
+  if(candidate)return {clip:candidate,recentReturned:recent.length,allTimeReturned:null};
+  const all=await helix('/clips',{broadcaster_id:broadcasterId,first:100});
+  return {clip:pickOwnedClip(all,broadcasterId),recentReturned:recent.length,allTimeReturned:all.length};
+}
 let nextAttemptAt=0;
 export async function probeExistingTwitchClip(state,helix) {
   if(process.env.SWEATY_TWITCH_MEDIA_PROBE!=='true' || state.channel!=='saevond' || state.live || state.ending || !/^\d+$/.test(state.broadcasterId || '')) return;
@@ -101,15 +109,17 @@ export async function probeExistingTwitchClip(state,helix) {
   nextAttemptAt=Date.now()+3600000;
   const {getAuthPersistenceStatus}=await import('../twitch/auth.js');
   const {getRedis}=await import('../storage/redis.js');
-  if(!getAuthPersistenceStatus().vodClipAuthorization){log.info('Twitch media probe deferred: clip scope unavailable');return;}
+  const auth=getAuthPersistenceStatus();
+  log.info('sweaty_clip_scope_receipt '+JSON.stringify({authorized:auth.authorized,liveClipAuthorization:auth.liveClipAuthorization,vodClipAuthorization:auth.vodClipAuthorization}));
+  if(!auth.vodClipAuthorization){log.info('Twitch media probe deferred: clip scope unavailable');return;}
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v2:'+state.broadcasterId,'reserved','EX',86400,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
-    const clips=await helix('/clips',{broadcaster_id:state.broadcasterId,first:5,started_at:new Date(now-30*86400000).toISOString(),ended_at:new Date(now).toISOString()});
-    const clip=pickOwnedClip(clips,state.broadcasterId);
+    const {clip,recentReturned,allTimeReturned}=await discoverOwnedClip(helix,state.broadcasterId,now);
+    log.info('sweaty_clip_discovery_receipt '+JSON.stringify({recentReturned,allTimeReturned,eligible:Boolean(clip),completeInventory:false}));
     if(!clip){log.info('Twitch media probe: no eligible existing clip');return;}
     const result=await analyzeExistingClip(clip);
     log.info('sweaty_twitch_media_receipt '+JSON.stringify(result));
