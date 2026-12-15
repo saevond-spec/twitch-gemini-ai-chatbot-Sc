@@ -72,24 +72,27 @@ async function fetchMedia(url, file) {
     return count;
   } finally { clearTimeout(timeout); }
 }
-function decode(file, outputArgs, maxOutput) {
+function decode(file, outputArgs, maxOutput, seconds=60) {
   return new Promise((resolve,reject) => {
     if (!ffmpegPath) { reject(new Error('ffmpeg_unavailable')); return; }
-    const child = spawn(ffmpegPath,['-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','file,pipe','-max_alloc','33554432','-threads','1','-filter_threads','1','-f','mov','-i',file,'-t','60',...outputArgs,'pipe:1'], {stdio:['ignore','pipe','pipe']});
+    const child = spawn(ffmpegPath,['-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','file,pipe','-max_alloc','33554432','-threads','1','-filter_threads','1','-f','mov','-i',file,'-t',String(seconds),...outputArgs,'pipe:1'], {stdio:['ignore','pipe','pipe']});
     let chunks=[], n=0, stderr='', aborted=false;
-    const timer=setTimeout(()=>{aborted=true; child.kill('SIGKILL');},20000);
-    child.stdout.on('data',chunk=>{ n+=chunk.length; if(n>maxOutput){aborted=true;child.kill('SIGKILL');}else if(!aborted) chunks.push(chunk); });
+    const timer=setTimeout(()=>{aborted='decode_time_limit'; child.kill('SIGKILL');},20000);
+    child.stdout.on('data',chunk=>{ n+=chunk.length; if(n>maxOutput&&!aborted){aborted='decode_output_limit';child.kill('SIGKILL');}else if(!aborted) chunks.push(chunk); });
     child.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-1000);});
     child.on('error',()=>{clearTimeout(timer);reject(new Error('ffmpeg_unavailable'));});
     child.on('close',code=>{
       clearTimeout(timer);
-      if(aborted) reject(new Error('decode_budget_exceeded'));
+      if(aborted) reject(new Error(aborted));
       else if(code!==0) reject(new Error(/matches no streams|does not contain any stream/i.test(stderr)?'missing_stream':'decode_failed'));
       else resolve(Buffer.concat(chunks));
     });
   });
 }
-export async function analyzeExistingClip(clip, { downloads = getClipDownloads, retrieve = fetchMedia, decoder = decode } = {}) {
+export async function analyzeExistingClip(clip, { downloads = getClipDownloads, retrieve = fetchMedia, decoder = decode, sampleSeconds = null } = {}) {
+  if(!Number.isFinite(clip?.duration)||clip.duration<5||clip.duration>60)throw Error('invalid_clip_duration');
+  const seconds=sampleSeconds===null?clip.duration:Math.min(clip.duration,sampleSeconds);
+  if(!Number.isFinite(seconds)||seconds<5||seconds>60)throw Error('invalid_sample_duration');
   const receipt=await downloads({broadcasterId:clip.broadcaster_id,clipId:clip.id});
   if(receipt?.clip_id!==clip.id) throw new Error('clip_receipt_mismatch');
   const url=chooseMediaUrl(receipt);
@@ -101,13 +104,14 @@ export async function analyzeExistingClip(clip, { downloads = getClipDownloads, 
   try {
     const file=join(dir,'clip.mp4');
     const bytes=await retrieve(url,file);
-    const video=measureVideo(await decoder(file,['-map','0:v:0','-an','-vf','fps=2,scale=96:54,format=gray','-f','rawvideo'],FRAME*122));
+    const video=measureVideo(await decoder(file,['-map','0:v:0','-an','-vf','fps=2,scale=96:54,format=gray','-f','rawvideo'],FRAME*(Math.ceil(seconds*2)+2),seconds));
     // Require coverage consistent with Twitch's duration, not just two decoded frames.
-    if(Math.abs(video.frames/2-clip.duration)>2) throw new Error('video_duration_mismatch');
+    if(Math.abs(video.frames/2-seconds)>1) throw new Error('video_duration_mismatch');
     let audio=null;
-    try { audio=measureAudio(await decoder(file,['-map','0:a:0','-vn','-ac','1','-ar','8000','-f','s16le'],976000)); }
+    try { audio=measureAudio(await decoder(file,['-map','0:a:0','-vn','-ac','1','-ar','8000','-f','s16le'],Math.ceil(seconds*16000)+16000,seconds));
+      if(Math.abs(audio.samples/8000-seconds)>1)throw Error('audio_duration_mismatch'); }
     catch(e){if(e.message!=='missing_stream') throw e;}
-    return {sourcePlatform:'twitch',clipId:clip.id,broadcasterId:clip.broadcaster_id,mediaBytes:bytes,duration:clip.duration,...video,audio,mediaDecoded:true,semanticVerified:false,publicationCreated:false};
+    return {sourcePlatform:'twitch',clipId:clip.id,broadcasterId:clip.broadcaster_id,mediaBytes:bytes,duration:clip.duration,sampleSeconds:seconds,fullClipDecoded:seconds===clip.duration,...video,audio,mediaDecoded:true,semanticVerified:false,publicationCreated:false};
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
 // Bounded discovery: recent first, then all-time if the recent sample is ineligible.
@@ -160,14 +164,14 @@ export async function probeExistingTwitchClip(state,helix) {
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v5:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v6:'+state.broadcasterId,'reserved','EX',86400,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
     const {clip,recentReturned,allTimeReturned,rows}=await discoverOwnedClip(helix,state.broadcasterId,now);
     try{await recordClipViewSample(redis,rows,state.broadcasterId,now);}catch{log.warn('Clip growth baseline unavailable');}
     log.info('sweaty_clip_discovery_receipt '+JSON.stringify({recentReturned,allTimeReturned,eligible:Boolean(clip),completeInventory:false}));
     if(!clip){log.info('Twitch media probe: no eligible existing clip');return;}
-    const result=await analyzeExistingClip(clip);
+    const result=await analyzeExistingClip(clip,{sampleSeconds:8});
     log.info('sweaty_twitch_media_receipt '+JSON.stringify(result));
   } catch(e) {
     const status=Number(e?.response?.status || 0);
