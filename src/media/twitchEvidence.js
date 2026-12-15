@@ -205,6 +205,13 @@ export async function probeExistingTwitchClip(state,helix) {
   if(!auth.vodClipAuthorization){log.info('Twitch media probe deferred: clip scope unavailable');return;}
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
+  if(process.env.SWEATY_VOD_PUBLICATION_TEST==='true'){
+    try{
+      const {runPublicationTest}=await import('./publicationTest.js');
+      const {createClipFromVod}=await import('../clips/twitchClipService.js');
+      await runPublicationTest({state,redis,helix,create:createClipFromVod,log,enabled:true});
+    }catch(e){log.warn('sweaty_publication_test_blocked '+(Number(e?.response?.status)||'preflight_failed'));}
+  }
   try {
     // At most one bounded decode attempt per eight hours across restarts.
     const reserved=await redis.set('sweatyclanker:twitch-media-probe-v8:'+state.broadcasterId,'reserved','EX',28800,'NX');
