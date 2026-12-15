@@ -25,6 +25,22 @@ export function reconcileLegacyPublication(rows,creatorId){
   const matches=(Array.isArray(rows)?rows:[]).filter(c=>c?.broadcaster_id===OWNER&&c.creator_id===creatorId&&c.title==='SweatyClanker automated VOD clip test'&&Date.parse(c.created_at)>=start&&Date.parse(c.created_at)<=end&&/^[A-Za-z0-9_-]{1,160}$/.test(c.id||'')&&/^\d+$/.test(c.video_id||'')&&Math.abs(Number(c.duration)-15)<=1).map(c=>({clipId:c.id,vodId:c.video_id,createdAt:c.created_at,duration:c.duration}));
   return {sampledClips:Array.isArray(rows)?rows.length:0,matches,exactIntentAvailable:false,publicationVerified:false,retryAllowed:false};
 }
+// Check only possible keys from owned, currently visible VODs and the
+// four offsets used by the historical test. Never scan unrelated Redis keys.
+export async function recoverLegacyIntents(redis,vods){
+  const candidates=[];
+  for(const v of (Array.isArray(vods)?vods:[]).slice(0,10)){
+    if(v?.user_id!==OWNER||v.type!=='archive'||!/^\d+$/.test(v.id||''))continue;
+    for(const endSeconds of [75,105,135,195]){
+      candidates.push({vodId:v.id,endSeconds,durationSeconds:15,createdAt:v.created_at||null,publishedAt:v.published_at||null,visibility:v.viewable||null});
+    }
+  }
+  if(!candidates.length||typeof redis.mget!=='function')return {checked:0,matches:[],exactAttribution:false};
+  const keys=candidates.map(c=>'sweatyclanker:vod-clip-intent:v1:'+OWNER+':'+c.vodId+':'+c.endSeconds+':15');
+  const values=await redis.mget(...keys);
+  const matches=candidates.flatMap((c,i)=>values[i]==='pending'?[{...c,reservation:'pending'}]:typeof values[i]==='string'&&/^created:[A-Za-z0-9_-]{1,160}$/.test(values[i])?[{...c,reservation:'created',clipId:values[i].slice(8)}]:[]);
+  return {checked:keys.length,matches,exactAttribution:false};
+}
 export async function runPublicationTest({state,redis,helix,create,log,enabled,lookupCreator=async()=> (await import('../twitch/auth.js')).getAuthenticatedUserId()}) {
   if(!enabled||state?.channel!=='saevond'||state.broadcasterId!==OWNER||state.live||state.ending||!redis)return;
   const key='sweatyclanker:owner-requested-vod-publication-test:20261215';
@@ -35,11 +51,16 @@ export async function runPublicationTest({state,redis,helix,create,log,enabled,l
     if(prior==='reserved'){
       const creatorId=await lookupCreator();
       if(!creatorId)return;
-      const auditKey=key+':reconciliation:v1';
+      const auditKey=key+':reconciliation:v2';
       if(await redis.set(auditKey,'checked','EX',3600,'NX')!=='OK')return;
       const rows=await helix('/clips',{broadcaster_id:OWNER,first:100,started_at:'2026-12-15T19:57:29Z',ended_at:'2026-12-15T20:57:30Z'});
       const report=reconcileLegacyPublication(rows,creatorId);
       log.info('sweaty_publication_reconciliation_receipt '+JSON.stringify(report));
+      try{
+        const vods=await helix('/videos',{user_id:OWNER,type:'archive',sort:'time',first:10});
+        const intents=await recoverLegacyIntents(redis,vods);
+        log.info('sweaty_vod_intent_diagnostic '+JSON.stringify(intents));
+      }catch(e){log.warn('sweaty_vod_intent_diagnostic_unavailable '+(Number(e?.response?.status)||'read_failed'));}
     }
     return;
   }
