@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip } from './twitchEvidence.js';
+import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip } from './twitchEvidence.js';
 
 const frame=96*54;
 const clip={id:'OwnedClip-1',broadcaster_id:'42',duration:5,view_count:5};
@@ -36,4 +36,27 @@ test('unapproved CDN rejected',async()=>{
 });
 test('partial video rejected',async()=>{
   await assert.rejects(analyzeExistingClip({...clip,duration:20},{downloads:async()=>({clip_id:clip.id,landscape_download_url:url}),retrieve:async()=>1234,decoder:async()=>Buffer.alloc(frame*2)}),/duration_mismatch/);
+});
+
+test('bounded recent discovery avoids unnecessary all-time call',async()=>{
+  const calls=[];
+  const result=await discoverOwnedClip(async(p,q)=>{calls.push([p,q]);return [clip];},'42',Date.parse('2026-12-15T00:00:00Z'));
+  assert.equal(result.clip.id,clip.id);
+  assert.equal(result.allTimeReturned,null);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][1].first,100);
+});
+test('empty recent results fall back to bounded all-time owned clips',async()=>{
+  const calls=[];
+  const result=await discoverOwnedClip(async(p,q)=>{calls.push(q);return q.started_at?[]:[{...clip,broadcaster_id:'99'},clip];},'42');
+  assert.equal(result.clip.id,clip.id);
+  assert.equal(result.recentReturned,0);
+  assert.equal(result.allTimeReturned,2);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].started_at,undefined);
+});
+test('no owned eligible clip remains explicit',async()=>{
+  const result=await discoverOwnedClip(async()=>[{...clip,broadcaster_id:'99'}],'42');
+  assert.equal(result.clip,null);
+  assert.equal(result.allTimeReturned,1);
 });
