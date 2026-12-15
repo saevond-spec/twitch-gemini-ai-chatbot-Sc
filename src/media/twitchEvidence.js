@@ -80,10 +80,13 @@ export function rankActivityWindows(videoBytes,audioBytes,seconds) {
     const visual=mean(m),sound=a.length===2?mean(a):null;
     const motionLift=Math.max(0,visual-baselineMotion),audioLift=sound===null?0:Math.max(0,sound-baselineAudio);
     // Bounded heuristic, not a probability or validated virality predictor.
-    const score=Math.round(100*(0.65*Math.min(1,motionLift/0.12)+0.35*Math.min(1,audioLift/0.08)));
-    windows.push({startSeconds:start,endSeconds:start+2,score,meanMotion:Number(visual.toFixed(6)),meanAudioRms:sound===null?null:Number(sound.toFixed(6)),classification:'activity_only'});
+    // Smooth saturation preserves ordering among strong signals instead of
+    // giving every loud/high-motion window the same maximum score.
+    const rawScore=100*(0.65*motionLift/(motionLift+0.12)+0.35*audioLift/(audioLift+0.08));
+    const score=Math.round(rawScore);
+    windows.push({startSeconds:start,endSeconds:start+2,score,rawScore,meanMotion:Number(visual.toFixed(6)),meanAudioRms:sound===null?null:Number(sound.toFixed(6)),classification:'activity_only'});
   }
-  const best=windows.sort((x,y)=>y.score-x.score||x.startSeconds-y.startSeconds)[0]||null;
+  const best=windows.sort((x,y)=>y.rawScore-x.rawScore||x.startSeconds-y.startSeconds)[0]||null;
   return {best:best?.score>0?best:null,windowsCompared:windows.length,semanticVerified:false,viralAccuracyVerified:false};
 }
 export function summarizeVodAvailability(rows,broadcasterId) {
