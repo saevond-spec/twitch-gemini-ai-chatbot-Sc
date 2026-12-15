@@ -6,6 +6,7 @@ import { createLogger } from '../logger/index.js';
 import bus from '../bus/index.js';
 import { createClipFromVod, createLiveClip } from '../clips/twitchClipService.js';
 import { enqueueTask } from '../queue/index.js';
+import { probeExistingTwitchClip } from '../media/twitchEvidence.js';
 import { finalWindowOffsetSeconds, finalWindowSignals } from '../../highlight-window.js';
 import {
   computeHighlightSignals,
@@ -358,6 +359,8 @@ export class HighlightDetector {
         }
       } else if (state.live) {
         await this.finishStream(state);
+      } else {
+        await probeExistingTwitchClip(state, (pathname, params) => this.helix(pathname, params));
       }
     } catch (error) {
       log.warn(`Could not check ${state.channel}`, error.message);
