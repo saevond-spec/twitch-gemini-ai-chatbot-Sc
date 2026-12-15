@@ -9,9 +9,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import ffmpegPath from 'ffmpeg-static';
-import { getClipDownloads } from '../clips/twitchClipService.js';
-import { getAuthPersistenceStatus } from '../twitch/auth.js';
-import { getRedis } from '../storage/redis.js';
+const getClipDownloads = async args => (await import('../clips/twitchClipService.js')).getClipDownloads(args);
 import { createLogger } from '../logger/index.js';
 
 const log = createLogger('TWITCH_MEDIA');
@@ -101,6 +99,8 @@ export async function probeExistingTwitchClip(state,helix) {
   if(process.env.SWEATY_TWITCH_MEDIA_PROBE!=='true' || state.channel!=='saevond' || state.live || state.ending || !/^\d+$/.test(state.broadcasterId || '')) return;
   if(Date.now()<nextAttemptAt) return;
   nextAttemptAt=Date.now()+3600000;
+  const {getAuthPersistenceStatus}=await import('../twitch/auth.js');
+  const {getRedis}=await import('../storage/redis.js');
   if(!getAuthPersistenceStatus().vodClipAuthorization){log.info('Twitch media probe deferred: clip scope unavailable');return;}
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
