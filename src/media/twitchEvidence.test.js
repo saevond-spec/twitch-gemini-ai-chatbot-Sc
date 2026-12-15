@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip } from './twitchEvidence.js';
+import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip, describeMediaUrl, chooseMediaUrl } from './twitchEvidence.js';
 
 const frame=96*54;
 const clip={id:'OwnedClip-1',broadcaster_id:'42',duration:5,view_count:5};
@@ -59,4 +59,18 @@ test('no owned eligible clip remains explicit',async()=>{
   const result=await discoverOwnedClip(async()=>[{...clip,broadcaster_id:'99'}],'42');
   assert.equal(result.clip,null);
   assert.equal(result.allTimeReturned,1);
+});
+
+test('approved portrait fallback does not trust a rejected landscape host',()=>{
+  assert.equal(chooseMediaUrl({landscape_download_url:'https://evil.example/clip.mp4',portrait_download_url:url}),url);
+  assert.equal(chooseMediaUrl({landscape_download_url:'https://evil.example/clip.mp4'}),null);
+});
+test('URL diagnostics never retain signed query or credentials',()=>{
+  const report=describeMediaUrl('https://user:secret@example.com/secret-path?token=secret-query#secret-fragment');
+  assert.equal(report.host,'example.com');
+  assert.equal(report.state,'rejected');
+  assert.equal(report.hasCredentials,true);
+  assert.equal(JSON.stringify(report).includes('secret'),false);
+  assert.deepEqual(describeMediaUrl(null),{state:'missing'});
+  assert.deepEqual(describeMediaUrl('not a URL'),{state:'malformed'});
 });
