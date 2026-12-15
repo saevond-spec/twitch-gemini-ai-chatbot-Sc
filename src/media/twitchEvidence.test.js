@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip, describeMediaUrl, chooseMediaUrl, buildClipViewSample, compareClipViewSamples } from './twitchEvidence.js';
+import { mediaUrlAllowed, pickOwnedClip, measureVideo, measureAudio, analyzeExistingClip, discoverOwnedClip, describeMediaUrl, chooseMediaUrl, buildClipViewSample, compareClipViewSamples, rankActivityWindows, summarizeVodAvailability } from './twitchEvidence.js';
 
 const frame=96*54;
 const clip={id:'OwnedClip-1',broadcaster_id:'42',duration:5,view_count:5};
@@ -121,4 +121,27 @@ test('bounded sample rejects incomplete audio coverage',async()=>{
     retrieve:async()=>1234,
     decoder:async(_file,args)=>args.includes('rawvideo')?Buffer.alloc(frame*16):Buffer.alloc(16000)
   }),/audio_duration_mismatch/);
+});
+
+test('silent static footage never earns an activity candidate',()=>{
+  const report=rankActivityWindows(Buffer.alloc(frame*16),Buffer.alloc(128000),8);
+  assert.equal(report.best,null);
+  assert.equal(report.semanticVerified,false);
+  assert.equal(report.viralAccuracyVerified,false);
+});
+test('localized audiovisual burst outranks quiet windows without claiming semantic events',()=>{
+  const video=Buffer.alloc(frame*16);
+  for(let f=6;f<=9;f++)video.fill(f%2?255:0,f*frame,(f+1)*frame);
+  const audio=Buffer.alloc(128000);
+  for(let i=3*16000;i<5*16000;i+=2)audio.writeInt16LE(12000,i);
+  const report=rankActivityWindows(video,audio,8);
+  assert.equal(report.best.startSeconds,3);
+  assert.equal(report.best.classification,'activity_only');
+  assert.ok(report.best.score>0);
+  assert.equal(report.semanticVerified,false);
+});
+test('archived VOD discovery rejects foreign and nonarchive videos',()=>{
+  const report=summarizeVodAvailability([{id:'99',user_id:'42',type:'archive'},{id:'100',user_id:'43',type:'archive'},{id:'101',user_id:'42',type:'upload'}],'42');
+  assert.deepEqual(report.eligibleArchiveIds,['99']);
+  assert.equal(report.publicationCreated,false);
 });
