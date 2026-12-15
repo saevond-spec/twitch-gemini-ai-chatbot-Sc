@@ -1,0 +1,121 @@
+// SweatyClanker only: evidence from an existing, broadcaster-owned Twitch clip.
+// No clip creation, social delivery, provider calls or persistent media storage.
+import axios from 'axios';
+import { spawn } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import ffmpegPath from 'ffmpeg-static';
+const getClipDownloads = async args => (await import('../clips/twitchClipService.js')).getClipDownloads(args);
+import { createLogger } from '../logger/index.js';
+
+const log = createLogger('TWITCH_MEDIA');
+const MAX_BYTES = 48 * 1024 * 1024;
+const FRAME = 96 * 54;
+const HOSTS = new Set(['production.assets.clips.twitchcdn.net','clips-media-assets2.twitch.tv']);
+export function mediaUrlAllowed(value) {
+  try {
+    const u = new URL(value);
+    return u.protocol === 'https:' && HOSTS.has(u.hostname) && !u.username && !u.password && !u.port && !u.hash;
+  } catch { return false; }
+}
+export function pickOwnedClip(rows, broadcasterId) {
+  return (Array.isArray(rows) ? rows : []).filter(c => c &&
+    c.broadcaster_id === broadcasterId && /^[A-Za-z0-9_-]{1,160}$/.test(c.id || '') &&
+    typeof c.duration === 'number' && Number.isFinite(c.duration) && c.duration >= 5 && c.duration <= 60)
+    .sort((a,b) => (Number(b.view_count)||0) - (Number(a.view_count)||0) || a.id.localeCompare(b.id))[0] || null;
+}
+export function measureVideo(bytes) {
+  const frames = bytes.length / FRAME;
+  if (!Number.isInteger(frames) || frames < 2 || frames > 122) throw new Error('video_evidence_incomplete');
+  let total = 0;
+  for (let i=FRAME;i<bytes.length;i++) total += Math.abs(bytes[i]-bytes[i-FRAME]);
+  return { frames, motion: Number((total / ((frames-1)*FRAME*255)).toFixed(6)) };
+}
+export function measureAudio(bytes) {
+  if (bytes.length < 2 || bytes.length % 2 || bytes.length > 976000) throw new Error('audio_evidence_incomplete');
+  let square = 0;
+  for (let i=0;i<bytes.length;i+=2) square += (bytes.readInt16LE(i)/32768)**2;
+  return { samples: bytes.length/2, rms: Number(Math.sqrt(square/(bytes.length/2)).toFixed(6)) };
+}
+async function fetchMedia(url, file) {
+  if (!mediaUrlAllowed(url)) throw new Error('media_host_rejected');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 35000);
+  try {
+    const response = await axios.get(url, { responseType:'stream', maxRedirects:0, timeout:15000, signal:controller.signal, proxy:false });
+    const size = Number(response.headers['content-length'] || 0);
+    if (size > MAX_BYTES) { response.data.destroy(); throw new Error('media_size_limit'); }
+    let count = 0;
+    const limit = new Transform({ transform(chunk, enc, cb) {
+      count += chunk.length;
+      if (count > MAX_BYTES) cb(new Error('media_size_limit')); else cb(null,chunk);
+    }});
+    await pipeline(response.data,limit,createWriteStream(file,{flags:'wx',mode:0o600}),{signal:controller.signal});
+    if (!count) throw new Error('empty_media');
+    return count;
+  } finally { clearTimeout(timeout); }
+}
+function decode(file, outputArgs, maxOutput) {
+  return new Promise((resolve,reject) => {
+    if (!ffmpegPath) { reject(new Error('ffmpeg_unavailable')); return; }
+    const child = spawn(ffmpegPath,['-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','file,pipe','-max_alloc','33554432','-threads','1','-filter_threads','1','-f','mov','-i',file,'-t','60',...outputArgs,'pipe:1'], {stdio:['ignore','pipe','pipe']});
+    let chunks=[], n=0, stderr='', aborted=false;
+    const timer=setTimeout(()=>{aborted=true; child.kill('SIGKILL');},20000);
+    child.stdout.on('data',chunk=>{ n+=chunk.length; if(n>maxOutput){aborted=true;child.kill('SIGKILL');}else if(!aborted) chunks.push(chunk); });
+    child.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-1000);});
+    child.on('error',()=>{clearTimeout(timer);reject(new Error('ffmpeg_unavailable'));});
+    child.on('close',code=>{
+      clearTimeout(timer);
+      if(aborted) reject(new Error('decode_budget_exceeded'));
+      else if(code!==0) reject(new Error(/matches no streams|does not contain any stream/i.test(stderr)?'missing_stream':'decode_failed'));
+      else resolve(Buffer.concat(chunks));
+    });
+  });
+}
+export async function analyzeExistingClip(clip, { downloads = getClipDownloads, retrieve = fetchMedia, decoder = decode } = {}) {
+  const receipt=await downloads({broadcasterId:clip.broadcaster_id,clipId:clip.id});
+  if(receipt?.clip_id!==clip.id) throw new Error('clip_receipt_mismatch');
+  const url=receipt.landscape_download_url || receipt.portrait_download_url;
+  if(!mediaUrlAllowed(url)) throw new Error('media_host_rejected');
+  const dir=await mkdtemp(join(tmpdir(),'sweaty-evidence-'));
+  try {
+    const file=join(dir,'clip.mp4');
+    const bytes=await retrieve(url,file);
+    const video=measureVideo(await decoder(file,['-map','0:v:0','-an','-vf','fps=2,scale=96:54,format=gray','-f','rawvideo'],FRAME*122));
+    // Require coverage consistent with Twitch's duration, not just two decoded frames.
+    if(Math.abs(video.frames/2-clip.duration)>2) throw new Error('video_duration_mismatch');
+    let audio=null;
+    try { audio=measureAudio(await decoder(file,['-map','0:a:0','-vn','-ac','1','-ar','8000','-f','s16le'],976000)); }
+    catch(e){if(e.message!=='missing_stream') throw e;}
+    return {sourcePlatform:'twitch',clipId:clip.id,broadcasterId:clip.broadcaster_id,mediaBytes:bytes,duration:clip.duration,...video,audio,mediaDecoded:true,semanticVerified:false,publicationCreated:false};
+  } finally { await rm(dir,{recursive:true,force:true}); }
+}
+let nextAttemptAt=0;
+export async function probeExistingTwitchClip(state,helix) {
+  if(process.env.SWEATY_TWITCH_MEDIA_PROBE!=='true' || state.channel!=='saevond' || state.live || state.ending || !/^\d+$/.test(state.broadcasterId || '')) return;
+  if(Date.now()<nextAttemptAt) return;
+  nextAttemptAt=Date.now()+3600000;
+  const {getAuthPersistenceStatus}=await import('../twitch/auth.js');
+  const {getRedis}=await import('../storage/redis.js');
+  if(!getAuthPersistenceStatus().vodClipAuthorization){log.info('Twitch media probe deferred: clip scope unavailable');return;}
+  const redis=getRedis();
+  if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
+  try {
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    if(reserved!=='OK') return;
+    const now=Date.now();
+    const clips=await helix('/clips',{broadcaster_id:state.broadcasterId,first:5,started_at:new Date(now-30*86400000).toISOString(),ended_at:new Date(now).toISOString()});
+    const clip=pickOwnedClip(clips,state.broadcasterId);
+    if(!clip){log.info('Twitch media probe: no eligible existing clip');return;}
+    const result=await analyzeExistingClip(clip);
+    log.info('sweaty_twitch_media_receipt '+JSON.stringify(result));
+  } catch(e) {
+    const status=Number(e?.response?.status || 0);
+    const safe=/^[a-z_]{1,64}$/.test(e?.message || '')?e.message:'operation_failed';
+    log.warn('Twitch media probe failed: '+(status?'http_'+status:safe));
+  }
+}

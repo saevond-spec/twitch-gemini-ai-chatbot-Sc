@@ -23,8 +23,9 @@ async function loadHighlightDetector(t) {
     'src/storage/redis.js': "let redis = null; export function getRedis() { return redis; } export function setRedis(value) { redis = value; }",
     'src/logger/index.js': "export function createLogger() { return { info() {}, warn() {}, error() {} }; }",
     'src/bus/index.js': "const bus = { on() {}, off() {} }; export default bus;",
-    'src/clips/twitchClipService.js': "export async function createClipFromVod() { return { id: 'stub', url: 'https://clips.twitch.tv/stub' }; }",
+    'src/clips/twitchClipService.js': "export async function createClipFromVod() { return { id: 'stub', url: 'https://clips.twitch.tv/stub' }; } export async function createLiveClip() { return { id: 'stub-live', url: 'https://clips.twitch.tv/stub-live' }; }",
     'src/queue/index.js': "export async function enqueueTask() { return { id: 'stub' }; }",
+    'src/media/twitchEvidence.js': "export async function probeExistingTwitchClip() {}",
     'src/highlights/scoring.js': scoring,
     'src/highlights/detector.js': detector,
     'highlight-window.js': helper

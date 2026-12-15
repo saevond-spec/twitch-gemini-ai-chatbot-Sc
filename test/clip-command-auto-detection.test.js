@@ -41,6 +41,7 @@ async function loadDetector(t) {
       export const jobs = [];
       export async function enqueueTask(name, data, opts) { jobs.push({ name, data, opts }); return { id: opts?.jobId || 'job' }; }
     `,
+    'src/media/twitchEvidence.js': "export async function probeExistingTwitchClip() {}",
     'src/highlights/scoring.js': scoring,
     'src/highlights/detector.js': detector,
     'highlight-window.js': helper,
