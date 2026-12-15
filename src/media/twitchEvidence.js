@@ -15,7 +15,9 @@ import { createLogger } from '../logger/index.js';
 const log = createLogger('TWITCH_MEDIA');
 const MAX_BYTES = 48 * 1024 * 1024;
 const FRAME = 96 * 54;
-const HOSTS = new Set(['production.assets.clips.twitchcdn.net','clips-media-assets2.twitch.tv']);
+// Exact distribution observed in the authenticated Helix clip-download response
+// on 2026-12-15. Never allow arbitrary CloudFront distributions or redirects.
+const HOSTS = new Set(['production.assets.clips.twitchcdn.net','clips-media-assets2.twitch.tv','d1ndex63qxojbr.cloudfront.net']);
 export function mediaUrlAllowed(value) {
   try {
     const u = new URL(value);
@@ -158,7 +160,7 @@ export async function probeExistingTwitchClip(state,helix) {
   const redis=getRedis();
   if(!redis){log.info('Twitch media probe deferred: durable reservation unavailable');return;}
   try {
-    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v4:'+state.broadcasterId,'reserved','EX',86400,'NX');
+    const reserved=await redis.set('sweatyclanker:twitch-media-probe-v5:'+state.broadcasterId,'reserved','EX',86400,'NX');
     if(reserved!=='OK') return;
     const now=Date.now();
     const {clip,recentReturned,allTimeReturned,rows}=await discoverOwnedClip(helix,state.broadcasterId,now);

@@ -91,3 +91,8 @@ test('first observation and mismatched broadcasters never imply growth',()=>{
   assert.equal(compareClipViewSamples(null,current).matchedViewDelta,null);
   assert.equal(compareClipViewSamples(buildClipViewSample([{...clip,broadcaster_id:'99'}],'99',1000),current).matchedViewDelta,null);
 });
+
+test('only the exact observed CloudFront distribution is permitted',()=>{
+  assert.equal(mediaUrlAllowed('https://d1ndex63qxojbr.cloudfront.net/clip.mp4?signature=test'),true);
+  for(const value of ['https://other.cloudfront.net/clip.mp4','https://d1ndex63qxojbr.cloudfront.net.evil.example/clip.mp4','http://d1ndex63qxojbr.cloudfront.net/clip.mp4','https://d1ndex63qxojbr.cloudfront.net:444/clip.mp4','https://user@d1ndex63qxojbr.cloudfront.net/clip.mp4'])assert.equal(mediaUrlAllowed(value),false);
+});
