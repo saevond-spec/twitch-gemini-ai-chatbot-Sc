@@ -20,16 +20,35 @@ export function choosePublicationTest(vods,broadcasterId) {
   }
   return null;
 }
-export async function runPublicationTest({state,redis,helix,create,log,enabled}) {
+export function reconcileLegacyPublication(rows,creatorId){
+  const start=Date.parse('2026-12-15T19:57:29Z'),end=Date.parse('2026-12-15T20:57:30Z');
+  const matches=(Array.isArray(rows)?rows:[]).filter(c=>c?.broadcaster_id===OWNER&&c.creator_id===creatorId&&c.title==='SweatyClanker automated VOD clip test'&&Date.parse(c.created_at)>=start&&Date.parse(c.created_at)<=end&&/^[A-Za-z0-9_-]{1,160}$/.test(c.id||'')&&/^\d+$/.test(c.video_id||'')&&Math.abs(Number(c.duration)-15)<=1).map(c=>({clipId:c.id,vodId:c.video_id,createdAt:c.created_at,duration:c.duration}));
+  return {sampledClips:Array.isArray(rows)?rows.length:0,matches,exactIntentAvailable:false,publicationVerified:false,retryAllowed:false};
+}
+export async function runPublicationTest({state,redis,helix,create,log,enabled,lookupCreator=async()=> (await import('../twitch/auth.js')).getAuthenticatedUserId()}) {
   if(!enabled||state?.channel!=='saevond'||state.broadcasterId!==OWNER||state.live||state.ending||!redis)return;
   const key='sweatyclanker:owner-requested-vod-publication-test:20261215';
-  if(await redis.get(key))return;
+  const prior=await redis.get(key);
+  if(prior){
+    // Recover evidence after the actual 2026-12-15 HTTP 500, without ever
+    // repeating the creation request. Legacy reservation lacks the VOD plan.
+    if(prior==='reserved'){
+      const creatorId=await lookupCreator();
+      if(!creatorId)return;
+      const auditKey=key+':reconciliation:v1';
+      if(await redis.set(auditKey,'checked','EX',3600,'NX')!=='OK')return;
+      const rows=await helix('/clips',{broadcaster_id:OWNER,first:100,started_at:'2026-12-15T19:57:29Z',ended_at:'2026-12-15T20:57:30Z'});
+      const report=reconcileLegacyPublication(rows,creatorId);
+      log.info('sweaty_publication_reconciliation_receipt '+JSON.stringify(report));
+    }
+    return;
+  }
   const vods=await helix('/videos',{user_id:OWNER,type:'archive',sort:'time',first:10});
   const plan=choosePublicationTest(vods,OWNER);
   if(!plan){log.info('sweaty_publication_test_blocked no_eligible_owned_archive');return;}
   // No expiry: this specific owner request can produce at most one attempt,
   // even after a process restart or ambiguous external failure.
-  if(await redis.set(key,'reserved','NX')!=='OK')return;
+  if(await redis.set(key,JSON.stringify({state:'reserved',plan,requestedAt:new Date().toISOString()}),'NX')!=='OK')return;
   try{
     const row=await create(plan);
     const {verifiedClipRow}=await import('../clips/verifiedClip.js');
