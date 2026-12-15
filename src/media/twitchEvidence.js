@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import ffmpegPath from 'ffmpeg-static';
+import {advanceBenchmark,chooseEvaluationClip,addPrediction,evaluateRanking} from './highlightBenchmark.js';
 const getClipDownloads = async args => (await import('../clips/twitchClipService.js')).getClipDownloads(args);
 import { createLogger } from '../logger/index.js';
 
@@ -216,8 +217,18 @@ export async function probeExistingTwitchClip(state,helix) {
     try{await recordClipViewSample(redis,rows,state.broadcasterId,now);}catch{log.warn('Clip growth baseline unavailable');}
     log.info('sweaty_clip_discovery_receipt '+JSON.stringify({recentReturned,allTimeReturned,eligible:Boolean(clip),completeInventory:false}));
     if(!clip){log.info('Twitch media probe: no eligible existing clip');return;}
-    const result=await analyzeExistingClip(clip,{sampleSeconds:8});
+    const benchmarkKey='sweatyclanker:highlight-benchmark:v1:'+state.broadcasterId;
+    let prior=null;
+    try{prior=JSON.parse(await redis.get(benchmarkKey)||'null');}catch{}
+    let ledger=advanceBenchmark(prior,rows,state.broadcasterId,now);
+    await redis.set(benchmarkKey,JSON.stringify(ledger),'EX',90*86400);
+    const selected=chooseEvaluationClip(rows,state.broadcasterId,ledger);
+    if(!selected){log.info('Highlight benchmark: no unscored eligible clip');return;}
+    const result=await analyzeExistingClip(selected,{sampleSeconds:8});
     log.info('sweaty_twitch_media_receipt '+JSON.stringify(result));
+    ledger=addPrediction(ledger,selected,result.activity.best?.rawScore||0,now);
+    if(await redis.set(benchmarkKey,JSON.stringify(ledger),'EX',90*86400)!=='OK')throw Error('benchmark_persistence_failed');
+    log.info('sweaty_highlight_benchmark_receipt '+JSON.stringify({pending:ledger.pending.length,...evaluateRanking(ledger.outcomes),predictionRecorded:true,source:'historical_owned_clip_sample'}));
   } catch(e) {
     const status=Number(e?.response?.status || 0);
     const safe=/^[a-z_]{1,64}$/.test(e?.message || '')?e.message:'operation_failed';
