@@ -96,3 +96,29 @@ test('only the exact observed CloudFront distribution is permitted',()=>{
   assert.equal(mediaUrlAllowed('https://d1ndex63qxojbr.cloudfront.net/clip.mp4?signature=test'),true);
   for(const value of ['https://other.cloudfront.net/clip.mp4','https://d1ndex63qxojbr.cloudfront.net.evil.example/clip.mp4','http://d1ndex63qxojbr.cloudfront.net/clip.mp4','https://d1ndex63qxojbr.cloudfront.net:444/clip.mp4','https://user@d1ndex63qxojbr.cloudfront.net/clip.mp4'])assert.equal(mediaUrlAllowed(value),false);
 });
+
+test('long clip probe decodes bounded sample without claiming full coverage',async()=>{
+  const requested=[];
+  const result=await analyzeExistingClip({...clip,duration:40},{
+    sampleSeconds:8,
+    downloads:async()=>({clip_id:clip.id,landscape_download_url:url}),
+    retrieve:async()=>1234,
+    decoder:async(_file,args,_limit,seconds)=>{
+      requested.push(seconds);
+      return args.includes('rawvideo')?Buffer.alloc(frame*16):Buffer.alloc(128000);
+    }
+  });
+  assert.deepEqual(requested,[8,8]);
+  assert.equal(result.sampleSeconds,8);
+  assert.equal(result.fullClipDecoded,false);
+  assert.equal(result.mediaDecoded,true);
+  assert.equal(result.semanticVerified,false);
+});
+test('bounded sample rejects incomplete audio coverage',async()=>{
+  await assert.rejects(analyzeExistingClip({...clip,duration:40},{
+    sampleSeconds:8,
+    downloads:async()=>({clip_id:clip.id,landscape_download_url:url}),
+    retrieve:async()=>1234,
+    decoder:async(_file,args)=>args.includes('rawvideo')?Buffer.alloc(frame*16):Buffer.alloc(16000)
+  }),/audio_duration_mismatch/);
+});
